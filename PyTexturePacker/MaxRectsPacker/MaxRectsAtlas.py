@@ -82,17 +82,17 @@ class MaxRectsAtlas(AtlasInterface):
                 max_rect.bottom = self.size[1] - self.border_padding
 
         if old_size[0] != self.size[0]:
-            new_rect = Rect(old_size[0] - self.border_padding,
-                            0 + self.border_padding,
-                            self.size[0] - old_size[0],
+            left = max(self.border_padding, old_size[0] - self.border_padding)
+            new_rect = Rect(left, self.border_padding,
+                            self.size[0] - self.border_padding - left,
                             self.size[1] - 2 * self.border_padding)
             self.max_rect_list.append(new_rect)
 
         if old_size[1] != self.size[1]:
-            new_rect = Rect(0 + self.border_padding,
-                            old_size[1] - self.border_padding,
+            top = max(self.border_padding, old_size[1] - self.border_padding)
+            new_rect = Rect(self.border_padding, top,
                             self.size[0] - 2 * self.border_padding,
-                            self.size[1] - old_size[1])
+                            self.size[1] - self.border_padding - top)
             self.max_rect_list.append(new_rect)
 
         self.max_rect_list = list(
@@ -179,7 +179,7 @@ class MaxRectsAtlas(AtlasInterface):
         if rank < rank_r:
             return index, rank, False
         else:
-            return index_r, rank, True
+            return index_r, rank_r, True
 
     def place_image_rect(self, rect_index, image_rect):
         rect = self.max_rect_list[rect_index]
