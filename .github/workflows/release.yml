@@ -2,20 +2,77 @@ name: Publish to PyPI
 
 on:
   push:
-    branches: [ "release" ]
-  pull_request:
-    branches: [ "release" ]
+    branches: [ "master" ]
+    tags: [ "v*" ]
+  workflow_dispatch:
 
+concurrency:
+  group: release-pypi
+  cancel-in-progress: false
 
 jobs:
-  pypi-publish:
-    name: upload release to PyPI
+  prepare:
+    name: Check release version
     runs-on: ubuntu-latest
-    # Specifying a GitHub environment is optional, but strongly encouraged
-    environment: release
-    permissions:
-      # IMPORTANT: this permission is mandatory for trusted publishing
-      id-token: write
+    outputs:
+      should_publish: ${{ steps.check.outputs.should_publish }}
+      need_tag: ${{ steps.check.outputs.need_tag }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Determine release target
+        id: check
+        shell: python3 {0}
+        run: |
+          import os
+          import subprocess
+          import sys
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              data = tomllib.load(f)
+
+          version = data["project"]["version"].strip()
+          tag = f"v{version}"
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+
+          if ref_type == "tag":
+              if ref_name != tag:
+                  print(f"Error: tag '{ref_name}' does not match pyproject.toml version '{version}' (expected '{tag}').", file=sys.stderr)
+                  sys.exit(1)
+              should_publish = True
+              need_tag = False
+          else:
+              existing = subprocess.run(
+                  ["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout.strip()
+              if existing:
+                  print(f"Tag {tag} already exists on origin; skipping release.")
+                  should_publish = False
+                  need_tag = False
+              else:
+                  print(f"New version detected: {version} (tag {tag} does not exist yet).")
+                  should_publish = True
+                  need_tag = True
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"should_publish={'true' if should_publish else 'false'}\n")
+              out.write(f"need_tag={'true' if need_tag else 'false'}\n")
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+
+  build:
+    name: Test and build distributions
+    needs: prepare
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -24,13 +81,63 @@ jobs:
           python-version: '3.12'
       - name: Install dependencies
         run: |
-          pip install setuptools wheel build
-      - name: Build
+          python -m pip install --upgrade pip
+          pip install build
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+      - name: Run tests
+        run: |
+          python test.py
+      - name: Build package
         run: |
           python -m build
-      # retrieve your distributions here
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ needs.prepare.outputs.version }}
+          path: dist/
+
+  pypi-publish:
+    name: Upload release to PyPI
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ needs.prepare.outputs.version }}
+          path: dist/
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
-        # with:
-        #   repository-url: https://test.pypi.org/legacy/
 
+  tag-and-release:
+    name: Create git tag and GitHub Release
+    needs: [prepare, pypi-publish]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ needs.prepare.outputs.version }}
+          path: dist/
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes
+          else
+            echo "GitHub Release $TAG already exists."
+          fi
